@@ -1,0 +1,6 @@
+services:
+  app:
+    image: ${IMAGE_REF:?IMAGE_REF is required}
+    environment:
+      SPRING_PROFILES_ACTIVE: ${APP_PROFILE:?APP_PROFILE is required}
+      TZ: ${APP_TZ:?APP_TZ is required}
