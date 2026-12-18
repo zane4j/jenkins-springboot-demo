@@ -10,6 +10,14 @@ pipeline {
 
     parameters {
         choice(name: 'TARGET_ENV', choices: ['DEV', 'PROD'], description: 'Select the deployment environment')
+        imageTag(name: 'IMAGE_TAG',
+            description: 'Select a published Registry version',
+            registry: 'https://registry.zane4j.com',
+            image: 'jenkins-springboot-demo',
+            credentialId: 'private-registry',
+            filter: '^([0-9]{8}-[0-9]{6}|0\\.0\\.[0-9]+)$',
+            defaultTag: '',
+            tagOrder: 'REV_NATURAL')
     }
 
     environment {
@@ -25,9 +33,19 @@ pipeline {
             }
         }
 
-        stage('Select Published Version') {
+        stage('Validate Published Version') {
             steps {
                 script {
+                    if (!(params.TARGET_ENV in ['DEV', 'PROD'])) {
+                        error('Select DEV or PROD before deployment.')
+                    }
+                    // Image Tag Parameter returns image:tag, not the bare tag.
+                    def selectedRef = params.IMAGE_TAG ?: ''
+                    if (!(selectedRef ==~ /jenkins-springboot-demo:([0-9]{8}-[0-9]{6}|0\.0\.[0-9]+)/)) {
+                        error('Select IMAGE_TAG on Build with Parameters. If this is the first run after updating the pipeline, return to the job page and build again.')
+                    }
+                    def selected = selectedRef.substring('jenkins-springboot-demo:'.length())
+
                     def tags = []
                     def last = ''
                     withCredentials([usernamePassword(credentialsId: 'private-registry',
@@ -58,17 +76,10 @@ pipeline {
                     def versions = tags.findAll { it ==~ /([0-9]{8}-[0-9]{6}|0\.0\.[0-9]+)/ }.unique().sort().reverse()
                     if (versions.isEmpty()) error('No published deployment versions found. Run the build pipeline first.')
 
-                    def selected
-                    timeout(time: 15, unit: 'MINUTES') {
-                        selected = input message: 'Deploy published image to ' + params.TARGET_ENV + '?',
-                            ok: 'Deploy selected version',
-                            parameters: [choice(name: 'IMAGE_TAG', choices: versions.join('\n'), description: 'Select an existing Registry image')]
-                    }
-
-                    if (!versions.contains(selected)) error('Invalid version selected')
-                    env.IMAGE_TAG = selected
-                    currentBuild.description = params.TARGET_ENV + ' | ' + env.IMAGE_TAG
-                    echo "Selected version: $IMAGE_TAG"
+                    if (!versions.contains(selected)) error('Selected version is not available in the Registry.')
+                    env.DEPLOY_TAG = selected
+                    currentBuild.description = params.TARGET_ENV + ' | ' + env.DEPLOY_TAG
+                    echo "Selected version: $DEPLOY_TAG"
                 }
             }
         }
@@ -86,12 +97,12 @@ pipeline {
                         export DOCKER_CONFIG="$(mktemp -d)"
                         trap 'rm -rf "$DOCKER_CONFIG"' EXIT
                         printf '%s\\n' "$REGISTRY_PASSWORD" | docker login "$REGISTRY" --username "$REGISTRY_USER" --password-stdin
-                        docker pull --platform linux/amd64 "$REGISTRY/$APP_NAME:$IMAGE_TAG"
-                        docker tag "$REGISTRY/$APP_NAME:$IMAGE_TAG" "$APP_NAME:$IMAGE_TAG"
+                        docker pull --platform linux/amd64 "$REGISTRY/$APP_NAME:$DEPLOY_TAG"
+                        docker tag "$REGISTRY/$APP_NAME:$DEPLOY_TAG" "$APP_NAME:$DEPLOY_TAG"
                         docker logout "$REGISTRY"
                     '''
                 }
-                sh 'bash deploy/deploy-mac.sh "$IMAGE_TAG"'
+                sh 'bash deploy/deploy-mac.sh "$DEPLOY_TAG"'
             }
         }
 
@@ -103,7 +114,7 @@ pipeline {
                 sshagent(credentials: ['zane4j-ssh']) {
                     sh '''
                         set -eu
-                        ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 deploy@zane4j.com "sudo -n /usr/local/sbin/deploy-jenkins-demo '$IMAGE_TAG'"
+                        ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 deploy@zane4j.com "sudo -n /usr/local/sbin/deploy-jenkins-demo '$DEPLOY_TAG'"
                     '''
                 }
             }
@@ -111,7 +122,7 @@ pipeline {
     }
 
     post {
-        success { echo "Deployment completed: $IMAGE_TAG" }
+        success { echo "Deployment completed: $DEPLOY_TAG" }
         failure { echo 'Deployment failed. Check stage logs and rollback result.' }
     }
 }
