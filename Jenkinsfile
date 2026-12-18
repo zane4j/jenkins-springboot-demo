@@ -8,6 +8,10 @@ pipeline {
         buildDiscarder(logRotator(numToKeepStr: '20'))
     }
 
+    parameters {
+        booleanParam(name: 'DEPLOY_TO_ZANE4J', defaultValue: false, description: 'Deploy this build to the zane4j demo service')
+    }
+
     environment {
         APP_NAME = 'jenkins-springboot-demo'
         REGISTRY = 'registry.zane4j.com'
@@ -69,6 +73,7 @@ pipeline {
             }
         }
         stage('Docker Push') {
+            options { timeout(time: 20, unit: 'MINUTES') }
             steps {
                 withCredentials([usernamePassword(
                     credentialsId: 'private-registry',
@@ -85,9 +90,31 @@ pipeline {
 
                         IMAGE="$REGISTRY/$APP_NAME:$IMAGE_TAG"
                         docker tag "$APP_NAME:$IMAGE_TAG" "$IMAGE"
-                        docker push "$IMAGE"
+                        attempt=1
+                        until docker push "$IMAGE"; do
+                            if [ "$attempt" -ge 3 ]; then
+                                exit 1
+                            fi
+                            echo "Push failed, retrying in 5 seconds..."
+                            sleep 5
+                            attempt=$((attempt + 1))
+                        done
                         echo "Published: $IMAGE"
                         docker logout "$REGISTRY"
+                    '''
+                }
+            }
+        }
+
+        stage('Deploy to zane4j') {
+            when {
+                expression { return params.DEPLOY_TO_ZANE4J }
+            }
+            steps {
+                sshagent(credentials: ['zane4j-ssh']) {
+                    sh '''
+                        set -eu
+                        ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 deploy@zane4j.com "sudo -n /usr/local/sbin/deploy-jenkins-demo '$IMAGE_TAG'"
                     '''
                 }
             }
@@ -97,7 +124,7 @@ pipeline {
 
     post {
         success {
-            echo 'CI passed and Docker image was pushed successfully.'
+            echo 'Image pushed; requested deployment (if enabled) passed.'
         }
         failure {
             echo 'Pipeline failed. Check the stage logs and test reports.'
