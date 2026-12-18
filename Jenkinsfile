@@ -9,7 +9,7 @@ pipeline {
     }
 
     parameters {
-        booleanParam(name: 'DEPLOY_TO_ZANE4J', defaultValue: false, description: 'Deploy this build to the zane4j demo service')
+        choice(name: 'DEPLOY_ENV', choices: ['NONE', 'DEV', 'PROD'], description: 'NONE: build and push; DEV: deploy locally on Mac; PROD: push and deploy to zane4j')
     }
 
     environment {
@@ -73,6 +73,9 @@ pipeline {
             }
         }
         stage('Docker Push') {
+            when {
+                expression { return params.DEPLOY_ENV != 'DEV' }
+            }
             options { timeout(time: 20, unit: 'MINUTES') }
             steps {
                 withCredentials([usernamePassword(
@@ -106,9 +109,18 @@ pipeline {
             }
         }
 
+        stage('Deploy to Mac DEV') {
+            when {
+                expression { return params.DEPLOY_ENV == 'DEV' }
+            }
+            steps {
+                sh 'bash deploy/deploy-mac.sh "$IMAGE_TAG"'
+            }
+        }
+
         stage('Deploy to zane4j') {
             when {
-                expression { return params.DEPLOY_TO_ZANE4J }
+                expression { return params.DEPLOY_ENV == 'PROD' }
             }
             steps {
                 sshagent(credentials: ['zane4j-ssh']) {
@@ -124,7 +136,7 @@ pipeline {
 
     post {
         success {
-            echo 'Image pushed; requested deployment (if enabled) passed.'
+            echo 'Selected build and deployment workflow completed successfully.'
         }
         failure {
             echo 'Pipeline failed. Check the stage logs and test reports.'
