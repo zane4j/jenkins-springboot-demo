@@ -3,12 +3,14 @@ pipeline {
 
     options {
         timestamps()
+        skipDefaultCheckout(true)
         disableConcurrentBuilds()
         buildDiscarder(logRotator(numToKeepStr: '20'))
     }
 
     environment {
         APP_NAME = 'jenkins-springboot-demo'
+        REGISTRY = 'registry.zane4j.com'
         IMAGE_TAG = "0.0.${BUILD_NUMBER}"
     }
 
@@ -66,11 +68,36 @@ pipeline {
                 '''
             }
         }
+        stage('Docker Push') {
+            steps {
+                withCredentials([usernamePassword(
+                    credentialsId: 'private-registry',
+                    usernameVariable: 'REGISTRY_USER',
+                    passwordVariable: 'REGISTRY_PASSWORD'
+                )]) {
+                    sh '''
+                        set +x
+                        set -eu
+                        export DOCKER_CONFIG="$(mktemp -d)"
+                        trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+
+                        printf '%s\\n' "$REGISTRY_PASSWORD" | docker login "$REGISTRY" --username "$REGISTRY_USER" --password-stdin
+
+                        IMAGE="$REGISTRY/$APP_NAME:$IMAGE_TAG"
+                        docker tag "$APP_NAME:$IMAGE_TAG" "$IMAGE"
+                        docker push "$IMAGE"
+                        echo "Published: $IMAGE"
+                        docker logout "$REGISTRY"
+                    '''
+                }
+            }
+        }
+
     }
 
     post {
         success {
-            echo 'CI passed and Docker image was built successfully.'
+            echo 'CI passed and Docker image was pushed successfully.'
         }
         failure {
             echo 'Pipeline failed. Check the stage logs and test reports.'
