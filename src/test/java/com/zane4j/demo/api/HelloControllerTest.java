@@ -17,7 +17,7 @@ class HelloControllerTest {
         mockMvc.perform(get("/api/hello"))
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.application", is("jenkins-springboot-demo")))
-                .andExpect(jsonPath("$.message", is("Hello from zane4j!")))
+                .andExpect(jsonPath("$.message", is("Hello from zane4j! CI/CD deployment verified. Version 2.")))
                 .andExpect(jsonPath("$.status", is("ok")));
     }
 }
