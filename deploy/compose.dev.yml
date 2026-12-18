@@ -1,0 +1,32 @@
+services:
+  app:
+    image: ${IMAGE_REF:?IMAGE_REF is required}
+    container_name: jenkins-springboot-demo-dev
+    platform: linux/amd64
+    restart: always
+    ports:
+      - "127.0.0.1:18081:8080"
+    environment:
+      SPRING_PROFILES_ACTIVE: dev
+      TZ: Asia/Shanghai
+      JAVA_TOOL_OPTIONS: "-Xmx192m"
+    mem_limit: 512m
+    healthcheck:
+      test:
+        - CMD
+        - bash
+        - -ec
+        - >-
+          exec 3<>/dev/tcp/127.0.0.1/8080;
+          printf 'GET /actuator/health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n' >&3;
+          IFS= read -r line <&3;
+          [[ "$$line" == 'HTTP/1.1 200 '* ]]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+      start_period: 20s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
