@@ -9,6 +9,6 @@ public class HelloController {
     @GetMapping("/hello")
     public Map<String, String> hello() {
         return Map.of("application", "jenkins-springboot-demo",
-                "message", "Hello from zane4j!", "status", "ok");
+                "message", "Hello from zane4j! CI/CD deployment verified. Version 2.", "status", "ok");
     }
 }
