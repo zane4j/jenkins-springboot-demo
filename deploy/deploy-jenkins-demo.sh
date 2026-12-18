@@ -10,8 +10,8 @@ APP_DIR=/opt/jenkins-springboot-demo
 REPO=registry.zane4j.com/jenkins-springboot-demo
 HEALTH_URL=http://127.0.0.1:18081/actuator/health
 
-if [[ $# -ne 1 || ! "$1" =~ ^0\.0\.[0-9]+$ ]]; then
-    echo "Usage: $0 0.0.BUILD_NUMBER" >&2
+if [[ $# -ne 1 || ! "$1" =~ ^(0\.0\.[0-9]+|[0-9]{8}-[0-9]{6})$ ]]; then
+    echo "Usage: $0 YYYYMMDD-HHMMSS (or legacy 0.0.BUILD_NUMBER)" >&2
     exit 2
 fi
 new="$1"
@@ -21,7 +21,7 @@ flock -n 9 || { echo "Another deployment is running" >&2; exit 1; }
 
 cd "$APP_DIR"
 old="$(sed -n 's/^IMAGE_TAG=//p' .env)"
-if [[ ! "$old" =~ ^0\.0\.[0-9]+$ ]]; then
+if [[ ! "$old" =~ ^(0\.0\.[0-9]+|[0-9]{8}-[0-9]{6})$ ]]; then
     echo "Invalid current IMAGE_TAG in .env; aborting" >&2
     exit 1
 fi
