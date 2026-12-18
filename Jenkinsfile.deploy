@@ -39,7 +39,7 @@ pipeline {
                                     set +x
                                     set -eu
                                     set -- --data-urlencode 'n=100'
-                                    if [ -n "$REGISTRY_LAST" ]; then
+                                    if [ -n "${REGISTRY_LAST:-}" ]; then
                                         set -- "$@" --data-urlencode "last=$REGISTRY_LAST"
                                     fi
                                     printf 'header = "Authorization: Basic %s"\\n' "$(printf '%s:%s' "$REGISTRY_USER" "$REGISTRY_PASSWORD" | base64 | tr -d '\\r\\n')" | curl -fsS --max-time 30 --retry 2 --config - --get "$@" "https://$REGISTRY/v2/$APP_NAME/tags/list"
