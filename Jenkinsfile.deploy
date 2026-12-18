@@ -1,0 +1,117 @@
+pipeline {
+    agent any
+
+    options {
+        timestamps()
+        skipDefaultCheckout(true)
+        disableConcurrentBuilds()
+        buildDiscarder(logRotator(numToKeepStr: '30'))
+    }
+
+    parameters {
+        choice(name: 'TARGET_ENV', choices: ['DEV', 'PROD'], description: 'Select the deployment environment')
+    }
+
+    environment {
+        APP_NAME = 'jenkins-springboot-demo'
+        REGISTRY = 'registry.zane4j.com'
+    }
+
+    stages {
+        stage('Checkout Deployment Configuration') {
+            steps {
+                deleteDir()
+                checkout scm
+            }
+        }
+
+        stage('Select Published Version') {
+            steps {
+                script {
+                    def tags = []
+                    def last = ''
+                    withCredentials([usernamePassword(credentialsId: 'private-registry',
+                        usernameVariable: 'REGISTRY_USER', passwordVariable: 'REGISTRY_PASSWORD')]) {
+                        while (true) {
+                            def raw
+                            withEnv(["REGISTRY_LAST=$last"]) {
+                                raw = sh(returnStdout: true, script: '''
+                                    set +x
+                                    set -eu
+                                    set -- --data-urlencode 'n=100'
+                                    if [ -n "$REGISTRY_LAST" ]; then
+                                        set -- "$@" --data-urlencode "last=$REGISTRY_LAST"
+                                    fi
+                                    printf 'header = "Authorization: Basic %s"\\n' "$(printf '%s:%s' "$REGISTRY_USER" "$REGISTRY_PASSWORD" | base64 | tr -d '\\r\\n')" | curl -fsS --max-time 30 --retry 2 --config - --get "$@" "https://$REGISTRY/v2/$APP_NAME/tags/list"
+                                ''').trim()
+                            }
+                            def page = readJSON text: raw, returnPojo: true
+                            def pageTags = page.tags ?: []
+                            tags.addAll(pageTags)
+                            if (pageTags.size() < 100) break
+                            def nextLast = pageTags[-1]
+                            if (nextLast == last) error('Registry pagination did not advance')
+                            last = nextLast
+                        }
+                    }
+
+                    def versions = tags.findAll { it ==~ /([0-9]{8}-[0-9]{6}|0\.0\.[0-9]+)/ }.unique().sort().reverse()
+                    if (versions.isEmpty()) error('No published deployment versions found. Run the build pipeline first.')
+
+                    def selected
+                    timeout(time: 15, unit: 'MINUTES') {
+                        selected = input message: 'Deploy published image to ' + params.TARGET_ENV + '?',
+                            ok: 'Deploy selected version',
+                            parameters: [choice(name: 'IMAGE_TAG', choices: versions.join('\n'), description: 'Select an existing Registry image')]
+                    }
+
+                    if (!versions.contains(selected)) error('Invalid version selected')
+                    env.IMAGE_TAG = selected
+                    currentBuild.description = params.TARGET_ENV + ' | ' + env.IMAGE_TAG
+                    echo "Selected version: $IMAGE_TAG"
+                }
+            }
+        }
+
+        stage('Deploy to Mac DEV') {
+            when {
+                expression { return params.TARGET_ENV == 'DEV' }
+            }
+            steps {
+                withCredentials([usernamePassword(credentialsId: 'private-registry',
+                    usernameVariable: 'REGISTRY_USER', passwordVariable: 'REGISTRY_PASSWORD')]) {
+                    sh '''
+                        set +x
+                        set -eu
+                        export DOCKER_CONFIG="$(mktemp -d)"
+                        trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+                        printf '%s\\n' "$REGISTRY_PASSWORD" | docker login "$REGISTRY" --username "$REGISTRY_USER" --password-stdin
+                        docker pull --platform linux/amd64 "$REGISTRY/$APP_NAME:$IMAGE_TAG"
+                        docker tag "$REGISTRY/$APP_NAME:$IMAGE_TAG" "$APP_NAME:$IMAGE_TAG"
+                        docker logout "$REGISTRY"
+                    '''
+                }
+                sh 'bash deploy/deploy-mac.sh "$IMAGE_TAG"'
+            }
+        }
+
+        stage('Deploy to zane4j PROD') {
+            when {
+                expression { return params.TARGET_ENV == 'PROD' }
+            }
+            steps {
+                sshagent(credentials: ['zane4j-ssh']) {
+                    sh '''
+                        set -eu
+                        ssh -o BatchMode=yes -o StrictHostKeyChecking=yes -o ConnectTimeout=10 deploy@zane4j.com "sudo -n /usr/local/sbin/deploy-jenkins-demo '$IMAGE_TAG'"
+                    '''
+                }
+            }
+        }
+    }
+
+    post {
+        success { echo "Deployment completed: $IMAGE_TAG" }
+        failure { echo 'Deployment failed. Check stage logs and rollback result.' }
+    }
+}
