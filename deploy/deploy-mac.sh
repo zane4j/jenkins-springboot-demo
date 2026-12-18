@@ -6,8 +6,8 @@ PROJECT=jenkins-springboot-demo-dev
 CONTAINER=jenkins-springboot-demo-dev
 COMPOSE_FILE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/compose.dev.yml"
 
-if [[ $# -ne 1 || ! "$1" =~ ^0\.0\.[0-9]+$ ]]; then
-    echo "Usage: $0 0.0.BUILD_NUMBER" >&2
+if [[ $# -ne 1 || ! "$1" =~ ^(0\.0\.[0-9]+|[0-9]{8}-[0-9]{6})$ ]]; then
+    echo "Usage: $0 YYYYMMDD-HHMMSS (or legacy 0.0.BUILD_NUMBER)" >&2
     exit 2
 fi
 new="$APP:$1"
