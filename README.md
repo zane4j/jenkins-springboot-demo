@@ -25,35 +25,33 @@ docker run --rm -p 8080:8080 jenkins-springboot-demo:0.0.1
 
 ## Jenkins CI/CD
 
-Use only the root `Jenkinsfile`. Packaging and deployment run in the same Pipeline job.
+Use only the root `Jenkinsfile` for one build-and-deploy Pipeline.
 
-### Setup
+### Jenkins job
 
-1. Install the Git Parameter, Git, Pipeline, Credentials Binding, JUnit and SSH Agent plugins as required. The Image Tag Parameter plugin is not needed.
-2. Create or reuse one Jenkins Pipeline job, e.g. `jenkins-springboot-demo`.
-3. Select **Pipeline script from SCM** and **Git**, with repository URL `https://github.com/zane4j/jenkins-springboot-demo.git`.
-4. Select the `github-credentials` credential, set the branch specifier to `*/main` and Script Path to `Jenkinsfile`.
-5. Save and run once using DEV to initialize the Jenkinsfile parameters if they are not yet visible. Disable the old split build/deploy jobs before running the new pipeline.
-
-### Build with Parameters
+- Pipeline script from SCM, Git repository `https://github.com/zane4j/jenkins-springboot-demo.git`.
+- Credential: `github-credentials`; branch specifier: `*/main`; Script Path: `Jenkinsfile`.
+- Configure parameters in the job UI, **not** in the Jenkinsfile.
 
 | Parameter | Values |
 | --- | --- |
-| CODE_BRANCH | Git repository branches, default `main` |
-| TARGET_ENV | `DEV` (Mac Docker Desktop) or `PROD` (zane4j server) |
+| CODE_BRANCH | Git Parameter, remote branches, default `main` |
+| ENV_CONFIG | `springboot-dev` or `springboot-prod` (Managed Files IDs) |
+| TARGET_NODES | Active Choices Reactive checkboxes, eligible node names for selected environment |
 
-The selected source branch is checked out explicitly. The pipeline generates a timestamp image tag in Asia/Shanghai time (`yyyyMMdd-HHmmss`), runs Maven verification, archives the JAR and build metadata, builds a linux/amd64 image, and publishes it to `registry.zane4j.com`. It then automatically deploys the same version to the selected environment; there is no separate image selection or build-only mode.
+The build runs on the node labeled `mac-build`, tests and packages the selected commit, generates an Asia/Shanghai timestamp tag, and publishes one linux/amd64 image to `registry.zane4j.com`. It deploys that image serially to selected nodes with labels `deploy dev` or `deploy prod`, checks health, and attempts local rollback on failure, stopping subsequent deployments.
 
-- DEV: uses the already built local image and the deployment script/configuration from main, with Compose health checking and rollback.
-- PROD: uses SSH and the server's existing root-owned deployment script, which pulls the published image, checks health, and rolls back on failure.
+DEV can reuse a local image; another node pulls it from the Registry if absent. PROD agents invoke the installed root-owned helper `/usr/local/sbin/deploy-jenkins-demo-v2`. No hard-coded target SSH address is used by the Pipeline.
 
-Required existing credentials: `github-credentials`, `private-registry` (username/password), and `zane4j-ssh` (SSH key). Jenkins must have JDK 21, Maven, Docker CLI, Compose and access to Docker Desktop; PROD also requires the existing SSH known_hosts setup and server deployment script/registry credentials.
+See [Agent deployment and configuration](AGENT-DEPLOYMENT.md) for node setup, Managed Files, credentials, and production provisioning.
 
-Verify after DEV deployment:
+### Verify
+
+After DEV deployment:
 
 ```bash
 curl -fsS http://localhost:18081/actuator/health
 curl -fsS http://localhost:18081/api/hello
 ```
 
-The same endpoints are available on the PROD host at `127.0.0.1:18081` through SSH.
+On the PROD server the same endpoints are available at `127.0.0.1:18081`.
