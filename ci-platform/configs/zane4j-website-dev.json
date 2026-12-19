@@ -1,0 +1,10 @@
+{
+  "app": "zane4j-website",
+  "environment": "DEV",
+  "host_port": 18082,
+  "container_port": 80,
+  "memory_mb": 128,
+  "health_probe": "wget",
+  "health_paths": ["/index.html", "/dictation.html"],
+  "env": {}
+}
