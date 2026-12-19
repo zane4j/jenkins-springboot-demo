@@ -70,17 +70,18 @@ pipeline {
                         }
                     }
                 }
-                stage('Build and Test') {
+                stage('Build and Test in Docker') {
                     steps {
-                        sh 'mvn -B clean verify'
-                    }
-                    post {
-                        always {
-                            junit testResults: 'target/surefire-reports/*.xml', allowEmptyResults: false
-                        }
+                        sh '''
+                            set -eu
+                            docker buildx version
+                            docker buildx build --platform linux/amd64 --progress plain --target artifacts --output type=local,dest=target .
+                            test -s target/app.jar
+                        '''
+                        junit testResults: 'target/surefire-reports/*.xml', allowEmptyResults: false
                     }
                 }
-        
+
                 stage('Archive Artifact') {
                     steps {
                         sh '''
@@ -90,17 +91,17 @@ pipeline {
                         archiveArtifacts artifacts: 'target/app.jar,build-info.txt', fingerprint: true
                     }
                 }
-        
+
                 stage('Build Image') {
                     steps {
                         sh '''
                             set -eu
-                            docker build --platform linux/amd64 --label "org.opencontainers.image.revision=$SOURCE_COMMIT" --label "org.opencontainers.image.version=$IMAGE_TAG" -t "$REGISTRY/$APP_NAME:$IMAGE_TAG" .
+                            docker buildx build --platform linux/amd64 --progress plain --target runtime --load --label "org.opencontainers.image.revision=$SOURCE_COMMIT" --label "org.opencontainers.image.version=$IMAGE_TAG" -t "$REGISTRY/$APP_NAME:$IMAGE_TAG" .
                             docker image inspect "$REGISTRY/$APP_NAME:$IMAGE_TAG" --format 'Image={{.RepoTags}} ID={{.Id}}'
                         '''
                     }
                 }
-        
+
                 stage('Publish Image') {
                     options { timeout(time: 20, unit: 'MINUTES') }
                     steps {
