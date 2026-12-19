@@ -1,0 +1,259 @@
+#!/usr/bin/python3 -I
+"""Restricted stateless-container deployment. Python >= 3.6."""
+import contextlib
+import fcntl
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+REGISTRY = 'registry.zane4j.com'
+APP_RE = re.compile(r'[a-z0-9][a-z0-9-]{0,62}\Z')
+TAG_RE = re.compile(r'(?:[0-9]{8}-[0-9]{6}|0\.0\.[0-9]+)\Z')
+PATH_RE = re.compile(r'/[A-Za-z0-9_./-]{0,127}\Z')
+SAFE_ENV = re.compile(r'[A-Z_][A-Z0-9_]{0,63}\Z')
+FIELDS = {'app', 'environment', 'host_port', 'container_port', 'memory_mb',
+          'health_probe', 'health_paths', 'env'}
+BASE_PATH = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin'
+
+def require(cond, msg):
+    if not cond:
+        raise ValueError(msg)
+
+def unique_object(pairs):
+    result = {}
+    for key, value in pairs:
+        require(key not in result, 'Duplicate configuration key.')
+        result[key] = value
+    return result
+
+def validate(data, app, profile):
+    require(type(data) is dict and set(data) == FIELDS, 'Unexpected or missing configuration keys.')
+    require(isinstance(app, str) and APP_RE.fullmatch(app) and not app.endswith('-'), 'Invalid app name.')
+    require(profile in ('DEV', 'PROD'), 'Invalid environment.')
+    require(data['app'] == app and data['environment'] == profile, 'Config app/environment mismatch.')
+    for key, low, high in [('host_port', 18000, 18999), ('container_port', 1, 65535), ('memory_mb', 64, 1024)]:
+        require(type(data[key]) is int and low <= data[key] <= high, 'Invalid ' + key)
+    require(data['health_probe'] in ('wget', 'curl', 'bash'), 'Invalid health probe.')
+    paths = data['health_paths']
+    require(type(paths) is list and 1 <= len(paths) <= 4 and all(isinstance(p, str) and PATH_RE.fullmatch(p) and not p.startswith('//') for p in paths), 'Invalid health paths.')
+    variables = data['env']
+    require(type(variables) is dict and len(variables) <= 32, 'Invalid env object.')
+    for key, value in variables.items():
+        require(SAFE_ENV.fullmatch(key) and isinstance(value, str) and len(value) <= 512 and all(32 <= ord(c) < 127 for c in value) and '$' not in value, 'Invalid environment variable.')
+        require(not re.search(r'(PASSWORD|SECRET|TOKEN|PRIVATE_KEY|CREDENTIAL)', key), 'Do not put secrets in Managed Files.')
+    return data
+
+def names(cfg):
+    name = cfg['app'] + ('-dev' if cfg['environment'] == 'DEV' else '')
+    return name
+
+def ref(cfg, tag):
+    require(isinstance(tag, str) and TAG_RE.fullmatch(tag), 'Invalid release tag.')
+    return REGISTRY + '/' + cfg['app'] + ':' + tag
+
+def compose_data(cfg, image):
+    port = cfg['container_port']
+    commands = []
+    for path in cfg['health_paths']:
+        url = 'http://127.0.0.1:{}{}'.format(port, path)
+        if cfg['health_probe'] == 'wget':
+            commands.append('wget -q -O /dev/null ' + url)
+        elif cfg['health_probe'] == 'curl':
+            commands.append('curl -fsS --max-time 3 -o /dev/null ' + url)
+        else:
+            commands.append("bash -ec 'exec 3<>/dev/tcp/127.0.0.1/{p}; printf \"GET {h} HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n\" >&3; IFS= read -r line <&3; [[ \"$$line\" == \"HTTP/1.1 200 \"* ]]'".format(p=port,h=path))
+    return {'services': {'app': {
+        'image': image, 'container_name': names(cfg), 'platform': 'linux/amd64',
+        'restart': 'always', 'ports': ['127.0.0.1:{}:{}'.format(cfg['host_port'], port)],
+        'mem_limit': str(cfg['memory_mb']) + 'm', 'environment': cfg['env'],
+        'security_opt': ['no-new-privileges:true'], 'pids_limit': 256,
+        'healthcheck': {'test': ['CMD-SHELL', ' && '.join(commands)], 'interval': '5s',
+                        'timeout': '5s', 'retries': 12, 'start_period': '20s'},
+        'logging': {'driver': 'json-file', 'options': {'max-size': '10m', 'max-file': '3'}}
+    }}}
+
+def trusted_path(path, uid):
+    s = os.lstat(path)
+    require(not stat.S_ISLNK(s.st_mode) and s.st_uid == uid and not (s.st_mode & 0o022), 'Unsafe state/helper path: ' + path)
+
+class Docker:
+    def __init__(self, profile):
+        self.env = {'PATH': BASE_PATH, 'HOME': '/root', 'DOCKER_CONFIG': '/root/.docker'} if profile == 'PROD' else dict(os.environ)
+        # DEV uses a Docker login supplied by Jenkins via DOCKER_CONFIG.
+        for key in list(self.env):
+            if key.startswith('COMPOSE_') or key in ('DOCKER_HOST','DOCKER_CONTEXT'):
+                self.env.pop(key, None)
+    def call(self, args, capture=False, allowed=False):
+        result = subprocess.run(['docker'] + args, env=self.env, stdout=subprocess.PIPE if capture else None,
+                                stderr=subprocess.PIPE if allowed else None, universal_newlines=True)
+        if result.returncode:
+            if not allowed or not re.search(r'No such (?:container|image|object)', result.stderr or '', re.IGNORECASE):
+                raise RuntimeError('Docker command failed: ' + args[0])
+        return result.stdout.strip() if capture and result.returncode == 0 else None
+    def inspect(self, kind, value, missing=False):
+        out = self.call([kind,'inspect', value], capture=True, allowed=missing)
+        return json.loads(out)[0] if out else None
+    def compose(self, cfg, image, state, args):
+        # JSON is a valid Compose file format; never accept arbitrary user Compose input.
+        path = os.path.join(state, names(cfg) + '-compose.json')
+        fd, tmp = tempfile.mkstemp(dir=state, prefix='.compose-')
+        try:
+            with os.fdopen(fd, 'w') as f:
+                json.dump(compose_data(cfg, image), f)
+            os.replace(tmp, path)
+        finally:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        self.call(['compose','--env-file','/dev/null','--project-directory',state,
+                   '-p',names(cfg),'-f',path] + args)
+    def health(self, name):
+        for _ in range(36):
+            obj = self.inspect('container', name, missing=True)
+            if obj and obj.get('State', {}).get('Health', {}).get('Status') == 'healthy':
+                return True
+            time.sleep(3)
+        return False
+
+def env_map(items):
+    return dict(item.split('=',1) for item in (items or []) if '=' in item)
+
+def inspect_matches(docker, c, cfg):
+    labels = c.get('Config', {}).get('Labels') or {}
+    require(labels.get('com.docker.compose.project') == names(cfg) and labels.get('com.docker.compose.service') == 'app', 'Container belongs to another project.')
+    h = c['HostConfig']
+    expected = {str(cfg['container_port']) + '/tcp': [{'HostIp':'127.0.0.1','HostPort':str(cfg['host_port'])}]}
+    require(h.get('PortBindings') == expected and h.get('Memory') == cfg['memory_mb']*1024*1024, 'Existing port/memory differs; review before migration.')
+    require(h.get('RestartPolicy', {}).get('Name') == 'always' and not c.get('Mounts') and not h.get('Privileged') and not h.get('CapAdd') and not h.get('Binds') and not h.get('Devices') and not h.get('DeviceRequests') and h.get('NetworkMode') not in ('host','none'), 'Existing service is not a supported stateless container.')
+    old_ref = c['Config']['Image']
+    require(old_ref.startswith(REGISTRY+'/'+cfg['app']+':') and TAG_RE.fullmatch(old_ref.rsplit(':',1)[1]), 'Unexpected existing image.')
+    image = docker.inspect('image', old_ref)
+    require(image['Id'] == c['Image'], 'Rollback image missing or retagged.')
+    expected_env = env_map(image.get('Config',{}).get('Env'))
+    expected_env.update(cfg['env'])
+    require(env_map(c['Config'].get('Env')) == expected_env, 'Existing application environment differs; review before migration.')
+    require(c['Config'].get('Entrypoint') == image.get('Config',{}).get('Entrypoint') and c['Config'].get('Cmd') == image.get('Config',{}).get('Cmd'), 'Existing command differs; review before migration.')
+    return old_ref
+
+def write_state(path, cfg, image):
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix='.state-')
+    try:
+        with os.fdopen(fd, 'w') as f:
+            json.dump({'config':cfg, 'image':image}, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+def rollout(docker, cfg, tag, state):
+    name = names(cfg)
+    new = ref(cfg, tag)
+    record = os.path.join(state, name + '.json')
+    current = docker.inspect('container', name, missing=True)
+    # Reject extra services in the same project rather than touching them.
+    listing = docker.call(['ps','-a','--filter','label=com.docker.compose.project='+name,'--format','{{.Names}}'],capture=True)
+    require(set((listing or '').splitlines()) <= {name}, 'Other containers belong to this Compose project.')
+    old_cfg = cfg
+    old = None
+    if os.path.exists(record):
+        trusted_path(record, os.geteuid())
+        with open(record) as f:
+            prior = json.load(f)
+        old_cfg = validate(prior['config'], cfg['app'], cfg['environment'])
+        require(current is not None, 'State exists but container is missing; review manually.')
+        old = inspect_matches(docker, current, old_cfg)
+        require(old == prior['image'], 'Container differs from saved release.')
+    elif current:
+        old = inspect_matches(docker, current, cfg)
+        print('Adopting matching existing stateless service.', flush=True)
+    # Pull before touching old container. Rollback uses already-local image.
+    docker.call(['pull','--platform','linux/amd64',new])
+    image = docker.inspect('image', new)
+    require(not image.get('Config',{}).get('Volumes'), 'Image-declared volumes not supported.')
+    if old:
+        require(docker.inspect('image',old)['Id'] == current['Image'], 'Rollback tag changed during pull.')
+    docker.compose(cfg,new,state,['config','--quiet'])
+    print('Deploying {}: {} -> {}'.format(name,old or 'first deployment',new),flush=True)
+    try:
+        docker.compose(cfg,new,state,['up','-d','--no-build','--pull','never','app'])
+        require(docker.health(name),'New container failed health check.')
+        write_state(record,cfg,new)
+    except Exception as exc:
+        print('Deployment failed; restoring previous release.',file=sys.stderr)
+        try:
+            if old:
+                docker.compose(old_cfg,old,state,['up','-d','--no-build','--pull','never','app'])
+                require(docker.health(name),'Rollback health check failed.')
+                write_state(record,old_cfg,old)
+                print('ROLLBACK SUCCESS: '+old,file=sys.stderr)
+            else:
+                # Only remove a newly created container with matching labels.
+                fresh = docker.inspect('container',name,missing=True)
+                if fresh:
+                    labels = fresh.get('Config',{}).get('Labels') or {}
+                    require(labels.get('com.docker.compose.project') == name and labels.get('com.docker.compose.service') == 'app','Unexpected container; not removing.')
+                    docker.compose(cfg,new,state,['rm','-sf','app'])
+        except Exception:
+            print('ROLLBACK FAILED: manual intervention required.',file=sys.stderr)
+        raise exc
+    print('DEPLOY SUCCESS: '+new,flush=True)
+
+def legacy_demo(docker, cfg, tag, state):
+    # Existing Spring Boot PROD is intentionally preserved, including its original root-owned Compose and .env.
+    helper = '/usr/local/sbin/deploy-jenkins-demo-v2'
+    if cfg['app'] != 'jenkins-springboot-demo' or cfg['environment'] != 'PROD' or not os.path.exists(helper):
+        return False
+    if os.path.exists(os.path.join(state,names(cfg)+'.json')):
+        return False
+    if not docker.inspect('container',names(cfg),missing=True):
+        return False
+    for p in ('/usr/local','/usr/local/sbin',helper):
+        trusted_path(p,0)
+    require(cfg['host_port']==18081 and cfg['container_port']==8080 and cfg['memory_mb']==384
+            and cfg['health_paths']==['/actuator/health'] and cfg['health_probe']=='bash'
+            and set(cfg['env'])=={'SPRING_PROFILES_ACTIVE','TZ'} and cfg['env']['SPRING_PROFILES_ACTIVE']=='prod'
+            and cfg['env']['TZ'] in ('Asia/Shanghai','UTC'), 'Legacy demo config differs; review prior to migration.')
+    print('Using reviewed legacy adapter for existing Spring Boot PROD.',flush=True)
+    contents = 'SPRING_PROFILES_ACTIVE=prod\nTZ={}\n'.format(cfg['env']['TZ'])
+    result = subprocess.run([helper,'prod',tag], input=contents, universal_newlines=True, env=docker.env)
+    require(result.returncode==0,'Legacy deployment failed.')
+    return True
+
+def main():
+    os.umask(0o077)
+    require(len(sys.argv)==4,'Usage: jenkins-deploy DEV|PROD APP TAG|--check < config.json')
+    profile, app, tag = sys.argv[1:]
+    require(profile in ('DEV','PROD') and APP_RE.fullmatch(app) and not app.endswith('-'),'Invalid profile/app.')
+    require((profile=='PROD') == (os.geteuid()==0),'PROD requires root; DEV requires unprivileged Agent.')
+    raw = sys.stdin.read(16385)
+    require(len(raw)<=16384,'Config too large.')
+    cfg = validate(json.loads(raw,object_pairs_hook=unique_object),app,profile)
+    docker = Docker(profile)
+    docker.call(['info'],capture=True)
+    docker.call(['compose','version'])
+    if tag=='--check':
+        print('DEPLOY CHECK OK: '+app+' '+profile)
+        return
+    ref(cfg,tag)
+    state = '/var/lib/jenkins-deploy' if profile=='PROD' else os.path.join(os.path.expanduser('~'),'.jenkins-deploy-state')
+    os.makedirs(state,mode=0o700,exist_ok=True)
+    trusted_path(state,os.geteuid())
+    lock_path = os.path.join(state,'.lock')
+    fd = os.open(lock_path,os.O_CREAT|os.O_RDWR|os.O_NOFOLLOW,0o600)
+    with os.fdopen(fd,'w') as lock:
+        fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        if not legacy_demo(docker,cfg,tag,state):
+            rollout(docker,cfg,tag,state)
+
+if __name__ == '__main__':
+    try:
+        main()
+    except Exception as exc:
+        print('DEPLOY ERROR: '+str(exc),file=sys.stderr)
+        sys.exit(1)
