@@ -1,10 +1,10 @@
-# Agent-based deployment migration
+# Agent-based deployment
 
-This migration keeps the existing production Compose file and its 384 MiB limit, ports, service name and restart policy. The new `deploy/compose.yml` is a Compose **override**, not a standalone Compose file. The same `deploy/deploy.sh` applies the override on each node. The previous scripts remain in this branch for migration/rollback and are not called by the new Jenkinsfile.
+This setup keeps the existing production Compose file and its 384 MiB limit, ports, service name and restart policy. The new `deploy/compose.yml` is a Compose **override**, not a standalone Compose file. The same `deploy/deploy.sh` applies the override on each node. The old scripts are available in Git history; the pipeline uses only deploy/deploy.sh.
 
 ## Job UI
 
-Use the existing single Pipeline job. Change **Pipeline script from SCM** branch to `*/ci/agent-deployment` temporarily. Keep Script Path `Jenkinsfile` and GitHub credentials `github-credentials`. Do not submit a production run before the production helper has been installed and checked.
+Use the existing single Pipeline job. Set **Pipeline script from SCM** branch to `*/main`. Keep Script Path `Jenkinsfile` and GitHub credentials `github-credentials`. Do not submit a production run before the production helper has been installed and checked.
 
 - `CODE_BRANCH`: Git Parameter (Branch), default `main`, filter `origin/(.*)`.
 - `ENV_CONFIG`: Choice, `springboot-dev` and `springboot-prod`.
@@ -28,7 +28,7 @@ Select main, springboot-dev, built-in. The pipeline builds once on mac-build, pu
 
 ## PROD provisioning (one-time, root on each production node)
 
-Retrieve `deploy/deploy.sh` and `deploy/compose.yml` from this reviewed migration branch onto the server (for example clone on Mac and SCP). Keep the existing root-owned base `/opt/jenkins-springboot-demo/docker-compose.yml` and `.env` untouched. Install the new helper and override alongside the original:
+Retrieve `deploy/deploy.sh` and `deploy/compose.yml` from the reviewed `main` branch onto the server (for example clone on Mac and SCP). Keep the existing root-owned base `/opt/jenkins-springboot-demo/docker-compose.yml` and `.env` untouched. Install the new helper and override alongside the original:
 
 ```bash
 install -d -o root -g root -m 755 /opt/jenkins-springboot-demo/agent-deploy
@@ -46,4 +46,4 @@ The helper validates argument count, release tag, profile and config keys; it ne
 
 Select main, springboot-prod, zane4j after DEV validation. Existing Compose project/service are checked before changing the container; failed health causes rollback and the old .env record remains. The existing base Compose file is intentionally retained to preserve host-specific configuration. The rollout proceeds serially; earlier successful nodes are not globally rolled back if a later node fails.
 
-A future PROD node needs the same root-owned base Compose service app, directory, .env (one IMAGE_TAG line), Registry access and reviewed helper. It does not need Maven. The original script is kept installed during the migration. Once both targets are verified, merge the migration branch into main and restore the job SCM branch to */main.
+A future PROD node needs the same root-owned base Compose service app, directory, .env (one IMAGE_TAG line), Registry access and reviewed helper. It does not need Maven. The original server-side helper may be kept as a migration backup; the current pipeline uses only the v2 helper. Both the built-in DEV node and zane4j PROD node have passed deployment validation. Source control documents the current setup, while deployed helper updates must be reviewed and installed on each production node.
