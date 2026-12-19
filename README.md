@@ -2,9 +2,8 @@
 A minimal Spring Boot 3.5 / Java 21 application for practicing a single Jenkins CI/CD pipeline.
 
 ## Requirements
-- JDK 21
-- Maven 3.9+
-- Docker (optional)
+- Docker with BuildKit/Buildx for image builds and CI (no host Maven or JDK required for compiling the application).
+- JDK 21 and Maven 3.9+ only if running the application directly outside Docker.
 
 ## Run locally
 ```bash
@@ -18,8 +17,7 @@ Endpoints:
 
 ## Build a Docker image
 ```bash
-mvn -B clean package
-docker build -t jenkins-springboot-demo:0.0.1 .
+docker buildx build --load -t jenkins-springboot-demo:0.0.1 .
 docker run --rm -p 8080:8080 jenkins-springboot-demo:0.0.1
 ```
 
@@ -39,7 +37,7 @@ Use only the root `Jenkinsfile` for one build-and-deploy Pipeline.
 | ENV_CONFIG | `springboot-dev` or `springboot-prod` (Managed Files IDs) |
 | TARGET_NODES | Active Choices Reactive checkboxes, eligible node names for selected environment |
 
-The build runs on the node labeled `mac-build`, tests and packages the selected commit, generates an Asia/Shanghai timestamp tag, and publishes one linux/amd64 image to `registry.zane4j.com`. It deploys that image serially to selected nodes with labels `deploy dev` or `deploy prod`, checks health, and attempts local rollback on failure, stopping subsequent deployments.
+The build runs on the node labeled `mac-build` using Docker Buildx. The selected branch must contain the current multi-stage Dockerfile and matching `.dockerignore` (merge the migration from main into older branches). Maven `clean verify` runs inside the builder stage using JDK 21 and Maven 3.9.9, with a persistent Maven dependency cache. Jenkins exports the JAR and Surefire XML reports from the `artifacts` target, then builds the `runtime` target using the same BuildKit cache. Failed Maven builds stop before publication; failure details appear in the Docker build log. Jenkins archives the successful JAR, test reports via JUnit, and build metadata. The pipeline generates an Asia/Shanghai timestamp tag, and publishes one linux/amd64 image to `registry.zane4j.com`. It deploys that image serially to selected nodes with labels `deploy dev` or `deploy prod`, checks health, and attempts local rollback on failure, stopping subsequent deployments.
 
 DEV can reuse a local image; another node pulls it from the Registry if absent. PROD agents invoke the installed root-owned helper `/usr/local/sbin/deploy-jenkins-demo-v2`. No hard-coded target SSH address is used by the Pipeline.
 
