@@ -9,7 +9,7 @@ Use the existing single Pipeline job. Set **Pipeline script from SCM** branch to
 - `CODE_BRANCH`: Git Parameter (Branch), default `main`, filter `origin/(.*)`.
 - `ENV_CONFIG`: Choice, `springboot-dev` and `springboot-prod`.
 - `TARGET_NODES`: Active Choices Reactive Parameter, checkboxes, referenced parameter `ENV_CONFIG`. Select actual node names, not an arbitrary label expression. The built-in node's normal name is `built-in`.
-- Build node label: `mac-build`. Deployment node labels: `deploy dev` or `deploy prod`. Only label trusted, authorized hosts. 
+- Build node label: `mac-build`. The build node needs Docker CLI, Buildx/BuildKit and Docker access, not host Maven. Each selected source branch must include the multi-stage Dockerfile with `artifacts` and `runtime` targets and matching `.dockerignore`. Deployment node labels: `deploy dev` or `deploy prod`. Only label trusted, authorized hosts. 
 - Keep existing `private-registry` username/password credential. 
 - Managed file IDs: `springboot-dev`, `springboot-prod`. The current supported keys are `SPRING_PROFILES_ACTIVE` (must match dev/prod) and `TZ` (Asia/Shanghai or UTC). Blank lines/comments allowed. Other keys fail closed. No secrets in Managed Files.
 
