@@ -1,3 +1,6 @@
 *
-!target/
-!target/app.jar
+!pom.xml
+!src/
+!src/**
+!Dockerfile
+!.dockerignore
