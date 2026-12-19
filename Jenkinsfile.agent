@@ -1,0 +1,179 @@
+// Project-specific pipeline. Deployment helpers are provisioned once per node.
+def action = ''
+def app = 'jenkins-springboot-demo'
+def profile = ''
+def sourceBranch = ''
+def targets = []
+
+pipeline {
+    agent none
+    options { timestamps(); skipDefaultCheckout(true); disableConcurrentBuilds() }
+    environment { REGISTRY = 'registry.zane4j.com' }
+    stages {
+        stage('Validate Selection') {
+            steps {
+                script {
+                    action = (params.ACTION ?: '').toString()
+                    env.DELIVERY_APP = app
+                    if (!(action in ['BUILD_ONLY','DEPLOY_ONLY','BUILD_AND_DEPLOY'])) {
+                        error('Configure ACTION.')
+                    }
+                    if (action != 'DEPLOY_ONLY') {
+                        sourceBranch = (params.CODE_BRANCH ?: '').toString().trim().replaceFirst(/^(refs\/remotes\/origin\/|refs\/heads\/|origin\/)/, '')
+                        if (!(sourceBranch ==~ /[A-Za-z0-9_.\/-]+/) || sourceBranch.startsWith('-')) {
+                            error('Select CODE_BRANCH.')
+                        }
+                    }
+                    if (action == 'DEPLOY_ONLY') {
+                        def selected = (params.IMAGE_TAG ?: '').toString().trim()
+                        def qualified = "${env.REGISTRY}/${app}:"
+                        def prefix = "${app}:"
+                        if (selected.startsWith(qualified)) {
+                            selected = selected.substring(qualified.length())
+                        } else if (selected.startsWith(prefix)) {
+                            selected = selected.substring(prefix.length())
+                        }
+                        if (!(selected ==~ /([0-9]{8}-[0-9]{6}|0\.0\.[0-9]+)/)) {
+                            error('Select a published IMAGE_TAG belonging to this application.')
+                        }
+                        env.RELEASE_TAG = selected
+                    }
+                    if (action != 'BUILD_ONLY') {
+                        profile = (params.TARGET_ENV ?: '').toString()
+                        if (!(profile in ['DEV','PROD'])) { error('Select TARGET_ENV.') }
+                        env.DELIVERY_PROFILE = profile
+                        targets = (params.TARGET_NODES ?: '').toString().split(',').collect { it.trim() }.findAll { it }.unique()
+                        if (!targets || targets.any { !(it ==~ /[A-Za-z0-9_.-]+/) }) {
+                            error('Select TARGET_NODES.')
+                        }
+                    }
+                    currentBuild.description = "${app} | ${action} | ${sourceBranch ?: env.RELEASE_TAG}"
+                }
+            }
+        }
+        stage('Prepare Deployment') {
+            when { beforeAgent true; expression { action != 'BUILD_ONLY' } }
+            agent { label 'mac-build' }
+            steps {
+                deleteDir()
+                script {
+                    def id = app + '-' + profile.toLowerCase()
+                    configFileProvider([configFile(fileId: id, variable: 'DEPLOY_CONFIG')]) {
+                        sh 'cp "$DEPLOY_CONFIG" release-config.json'
+                    }
+                }
+                stash name: 'universal-deploy', includes: 'release-config.json'
+            }
+            post { cleanup { deleteDir() } }
+        }
+        stage('Check Selected Nodes') {
+            when { expression { action != 'BUILD_ONLY' } }
+            steps {
+                script {
+                    for (String target : targets) {
+                        timeout(time: 2, unit: 'MINUTES') {
+                            node("${target} && deploy && ${profile.toLowerCase()}") {
+                                if (env.NODE_NAME != target) { error('Wrong target node.') }
+                                dir('universal-deploy') {
+                                    deleteDir()
+                                    try {
+                                        unstash 'universal-deploy'
+                                        if (profile == 'PROD') {
+                                            sh 'sudo -n /usr/local/sbin/jenkins-deploy PROD "$DELIVERY_APP" --check < release-config.json'
+                                        } else {
+                                            sh 'python3 -I "$HOME/.jenkins-deploy-bin/jenkins-deploy" DEV "$DELIVERY_APP" --check < release-config.json'
+                                        }
+                                    } finally { deleteDir() }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        stage('Build and Publish') {
+            when { beforeAgent true; expression { action != 'DEPLOY_ONLY' } }
+            agent { label 'mac-build' }
+            options { timeout(time: 40, unit: 'MINUTES') }
+            steps {
+                deleteDir()
+                script {
+                    git branch: sourceBranch, credentialsId: 'github-credentials',
+                        url: 'https://github.com/zane4j/jenkins-springboot-demo.git'
+                    env.RELEASE_TAG = sh(script:'TZ=Asia/Shanghai date +%Y%m%d-%H%M%S',returnStdout:true).trim()
+                    env.SOURCE_COMMIT = sh(script:'git rev-parse HEAD',returnStdout:true).trim()
+                    currentBuild.description = "${app} | ${action} | ${sourceBranch} | ${env.RELEASE_TAG}"
+                    sh 'docker buildx build --platform linux/amd64 --progress plain --target artifacts --output type=local,dest=target .'
+                    junit testResults: 'target/surefire-reports/*.xml', allowEmptyResults: false
+                }
+                sh '''
+                    set -eu
+                    docker buildx build --platform linux/amd64 --progress plain --load \
+                      --label "org.opencontainers.image.revision=$SOURCE_COMMIT" \
+                      --label "org.opencontainers.image.version=$RELEASE_TAG" \
+                      -t "$REGISTRY/$DELIVERY_APP:$RELEASE_TAG" .
+                    printf 'IMAGE_TAG=%s\\nSOURCE_COMMIT=%s\\n' "$RELEASE_TAG" "$SOURCE_COMMIT" > build-info.txt
+                '''
+                withCredentials([usernamePassword(credentialsId:'private-registry',usernameVariable:'REGISTRY_USER',passwordVariable:'REGISTRY_PASSWORD')]) {
+                    sh '''
+                        set +x
+                        set -eu
+                        export DOCKER_CONFIG="$(mktemp -d)"
+                        trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+                        printf '%s\\n' "$REGISTRY_PASSWORD" | docker login "$REGISTRY" --username "$REGISTRY_USER" --password-stdin
+                        code="$(printf 'header = "Authorization: Basic %s"\\n' "$(printf '%s:%s' "$REGISTRY_USER" "$REGISTRY_PASSWORD" | base64 | tr -d '\\r\\n')" | curl -sS --max-time 30 --config - -o /dev/null -w '%{http_code}' -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json, application/vnd.docker.distribution.manifest.list.v2+json' "https://$REGISTRY/v2/$DELIVERY_APP/manifests/$RELEASE_TAG")"
+                        [ "$code" = 404 ] || { echo "Tag already exists or Registry returned $code" >&2; exit 1; }
+                        image="$REGISTRY/$DELIVERY_APP:$RELEASE_TAG"
+                        attempt=1
+                        until docker push "$image"; do
+                            [ "$attempt" -lt 3 ] || exit 1
+                            attempt=$((attempt + 1))
+                            sleep 5
+                        done
+                        echo "PUBLISHED: $image"
+                    '''
+                }
+                archiveArtifacts artifacts:'build-info.txt', fingerprint:true
+            }
+            post { cleanup { deleteDir() } }
+        }
+        stage('Deploy Selected Nodes') {
+            when { expression { action != 'BUILD_ONLY' } }
+            steps {
+                script {
+                    for (String target : targets) {
+                        timeout(time: 15, unit: 'MINUTES') {
+                            node("${target} && deploy && ${profile.toLowerCase()}") {
+                                if (env.NODE_NAME != target) { error('Wrong target node.') }
+                                dir('universal-deploy') {
+                                    deleteDir()
+                                    try {
+                                        unstash 'universal-deploy'
+                                        if (profile == 'PROD') {
+                                            sh 'sudo -n /usr/local/sbin/jenkins-deploy PROD "$DELIVERY_APP" "$RELEASE_TAG" < release-config.json'
+                                        } else {
+                                            withCredentials([usernamePassword(credentialsId:'private-registry',usernameVariable:'REGISTRY_USER',passwordVariable:'REGISTRY_PASSWORD')]) {
+                                                sh '''
+                                                    set +x
+                                                    set -eu
+                                                    export DOCKER_CONFIG="$(mktemp -d)"
+                                                    trap 'rm -rf "$DOCKER_CONFIG"' EXIT
+                                                    printf '%s\\n' "$REGISTRY_PASSWORD" | docker login "$REGISTRY" --username "$REGISTRY_USER" --password-stdin
+                                                    python3 -I "$HOME/.jenkins-deploy-bin/jenkins-deploy" DEV "$DELIVERY_APP" "$RELEASE_TAG" < release-config.json
+                                                '''
+                                            }
+                                        }
+                                    } finally { deleteDir() }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    post {
+        success { echo "${app} | ${action} completed: ${env.RELEASE_TAG}" }
+        failure { echo 'Build/deployment failed; inspect node logs and rollback result. Later nodes were not deployed.' }
+    }
+}
