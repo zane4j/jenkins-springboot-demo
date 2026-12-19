@@ -1,0 +1,14 @@
+{
+  "app": "jenkins-springboot-demo",
+  "environment": "DEV",
+  "host_port": 18081,
+  "container_port": 8080,
+  "memory_mb": 512,
+  "health_probe": "bash",
+  "health_paths": ["/actuator/health"],
+  "env": {
+    "SPRING_PROFILES_ACTIVE": "dev",
+    "TZ": "Asia/Shanghai",
+    "JAVA_TOOL_OPTIONS": "-Xmx192m"
+  }
+}
